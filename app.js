@@ -1063,7 +1063,7 @@ cancelBtn.addEventListener("click", () => halt("cancel"));
 function showStudio() {
   libraryView.hidden = true;
   studio.hidden = false;
-  libraryBtn.textContent = "편집한 영상";
+  libraryBtn.textContent = "생성한 GIF";
 }
 
 async function showLibrary() {

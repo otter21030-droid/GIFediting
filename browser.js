@@ -485,7 +485,9 @@ const GifBrowser = (() => {
       }
       inputName = nextName;
       sourceBytes = new Uint8Array(await file.arrayBuffer());
-      await ff.writeFile(inputName, sourceBytes);
+      // ffmpeg.wasm transfers the backing buffer to its worker. Always give it
+      // a disposable copy so stop/resume can rewrite the original input.
+      await ff.writeFile(inputName, new Uint8Array(sourceBytes));
       inputReady = true;
       const log = await probeLogs(ff, inputName);
       const info = describe(file.name, file.size, log);
@@ -551,7 +553,7 @@ const GifBrowser = (() => {
       if (operation !== operationVersion) throw new Error("Conversion was interrupted.");
       if (!inputReady) {
         if (!sourceBytes) throw new Error("missing");
-        await ff.writeFile(inputName, sourceBytes);
+        await ff.writeFile(inputName, new Uint8Array(sourceBytes));
         inputReady = true;
       }
       const overlay = await writeOverlay(ff, options.overlay);
@@ -596,7 +598,7 @@ const GifBrowser = (() => {
         await run(ff, paletteArgs, (ratio) => emit("palette", ratio), options.span, operation, 0);
         resumeCheckpoint.paletteBytes = await ff.readFile("palette.png");
       } else if (checkpoint === "encode" && resumeCheckpoint.paletteBytes) {
-        await ff.writeFile("palette.png", resumeCheckpoint.paletteBytes);
+        await ff.writeFile("palette.png", new Uint8Array(resumeCheckpoint.paletteBytes));
       }
       if (checkpoint !== "read") {
         stage = "GIF 인코딩";

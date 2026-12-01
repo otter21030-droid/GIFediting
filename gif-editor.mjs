@@ -8,6 +8,10 @@
   const fileQueue = $("#gifFileQueue");
   const alertBox = $("#gifAlert");
   const workspace = $("#editorWorkspace");
+  const editedLibrary = $("#editedLibrary");
+  const editedLibraryGrid = $("#editedLibraryGrid");
+  const editedLibraryEmpty = $("#editedLibraryEmpty");
+  const overlayLayer = $("#editorOverlayLayer");
   const originalGif = $("#originalGif");
   let resultGif = $("#resultGif");
   const config = $("#toolConfig");
@@ -22,6 +26,8 @@
   const resultFrames = $("#resultFrames");
   const resultFrameList = $("#resultFrameList");
   const saveConfig = $("#saveConfig");
+  const addMoreEditButton = $("#additionalEdit");
+  const editOriginalButton = $("#editOriginalAgain");
   const toolsHeading = $(".tools-heading");
   const addGifButton = document.createElement("button");
   addGifButton.type = "button";
@@ -29,22 +35,19 @@
   addGifButton.textContent = "GIF 추가";
   addGifButton.hidden = true;
   toolsHeading.append(addGifButton);
-  const editAgainButton = document.createElement("button");
-  editAgainButton.type = "button";
-  editAgainButton.className = "btn cancel";
-  editAgainButton.textContent = "편집본 수정";
-  editAgainButton.hidden = true;
-  saveConfig.append(editAgainButton);
-
   const toolNames = {
     resize: "Resize", crop: "Crop", downsize: "Downsizing", format: "Format Convert",
     rotate: "Rotate", optimize: "Optimize", reverse: "Reverse", speed: "Speed", cut: "Cut",
+    sticker: "Stickers", text: "Text",
   };
   let ffmpeg = null;
   let loadPromise = null;
   let sourceFile = null;
   let sourceBytes = null;
   let sourceMeta = null;
+  let originalFile = null;
+  let originalBytes = null;
+  let originalMeta = null;
   let resultBlob = null;
   let resultName = "";
   let resultType = "image/gif";
@@ -53,7 +56,12 @@
   let editorFiles = [];
   let addingMoreFiles = false;
   let editorBusy = false;
+  let overlays = [];
+  let selectedOverlayId = "";
+  let overlayDrag = null;
+  let editorLibraryDb = null;
   const frameUrls = new Map();
+  const libraryUrls = [];
 
   function setEditorBusy(value) {
     editorBusy = value;
@@ -109,6 +117,181 @@
     alertBox.hidden = !text;
     alertBox.textContent = text;
     alertBox.classList.toggle("is-error", isError);
+  }
+
+  function setOriginalCollapsed(collapsed) {
+    const toggle = document.querySelector('[data-target="originalBody"]');
+    $("#originalBody").hidden = collapsed;
+    $("#originalMeta").hidden = collapsed;
+    toggle.textContent = collapsed ? "+" : "−";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.setAttribute("aria-label", collapsed ? "원본 GIF 제목만 표시" : "원본 GIF 미리보기 접기");
+  }
+
+  function openLibraryDb() {
+    if (editorLibraryDb) return Promise.resolve(editorLibraryDb);
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open("gif-studio-edited-library", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("gifs", { keyPath: "id" });
+      request.onsuccess = () => { editorLibraryDb = request.result; resolve(editorLibraryDb); };
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  async function putEditedGif(blob, name) {
+    const db = await openLibraryDb();
+    const item = { id: crypto.randomUUID(), name, savedAt: new Date().toISOString(), blob };
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction("gifs", "readwrite");
+      tx.objectStore("gifs").put(item);
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function renderEditedLibrary() {
+    for (const url of libraryUrls.splice(0)) URL.revokeObjectURL(url);
+    editedLibraryGrid.replaceChildren();
+    try {
+      const db = await openLibraryDb();
+      const records = await new Promise((resolve, reject) => {
+        const tx = db.transaction("gifs", "readonly");
+        const request = tx.objectStore("gifs").getAll();
+        request.onsuccess = () => resolve(request.result || []);
+        request.onerror = () => reject(request.error);
+      });
+      records.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+      editedLibraryEmpty.hidden = records.length > 0;
+      for (const item of records) {
+        const card = document.createElement("article");
+        card.className = "edited-gif-card";
+        const image = document.createElement("img");
+        image.src = URL.createObjectURL(item.blob);
+        libraryUrls.push(image.src);
+        image.alt = item.name;
+        const details = document.createElement("div");
+        details.className = "edited-gif-details";
+        const title = document.createElement("strong");
+        title.textContent = item.name;
+        const date = document.createElement("small");
+        date.textContent = new Date(item.savedAt).toLocaleString("ko-KR");
+        const actions = document.createElement("div");
+        actions.className = "edited-gif-actions";
+        const edit = document.createElement("button");
+        edit.type = "button"; edit.textContent = "편집";
+        edit.addEventListener("click", async () => { editedLibrary.hidden = true; await loadGif(new File([item.blob], item.name, { type: "image/gif" })); });
+        const download = document.createElement("button");
+        download.type = "button"; download.textContent = "다운로드";
+        download.addEventListener("click", () => saveBlob(item.name, item.blob));
+        const remove = document.createElement("button");
+        remove.type = "button"; remove.textContent = "삭제";
+        remove.addEventListener("click", async () => {
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction("gifs", "readwrite"); tx.objectStore("gifs").delete(item.id);
+            tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+          });
+          await renderEditedLibrary();
+        });
+        actions.append(edit, download, remove);
+        details.append(title, date, actions);
+        card.append(image, details);
+        editedLibraryGrid.append(card);
+      }
+    } catch (error) {
+      editedLibraryEmpty.hidden = false;
+      editedLibraryEmpty.textContent = "편집 GIF 보관함을 열지 못했습니다. 브라우저 저장 공간을 확인해 주세요.";
+    }
+  }
+
+  function saveBlob(name, blob) {
+    const anchor = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    anchor.href = url; anchor.download = name; anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function renderOverlays() {
+    if (!overlayLayer) return;
+    overlayLayer.replaceChildren();
+    for (const item of overlays) {
+      const node = document.createElement("div");
+      node.className = `editor-${item.kind}${item.id === selectedOverlayId ? " selected" : ""}`;
+      node.dataset.overlayId = item.id;
+      node.style.left = `${item.x * 100}%`;
+      node.style.top = `${item.y * 100}%`;
+      if (item.kind === "sticker") {
+        node.textContent = item.value;
+        node.style.fontSize = `${Math.max(20, item.size * sourceMeta.width)}px`;
+      } else {
+        node.textContent = item.value;
+        node.style.fontSize = `${Math.max(14, item.size * sourceMeta.width)}px`;
+        node.style.fontWeight = String(item.weight);
+        node.style.color = item.color;
+        node.style.opacity = String(item.opacity);
+      }
+      overlayLayer.append(node);
+    }
+  }
+
+  function addOverlay(kind, value, style = {}) {
+    const item = { id: crypto.randomUUID(), kind, value, x: 0.5, y: 0.5, size: 0.12, ...style };
+    overlays.push(item);
+    selectedOverlayId = item.id;
+    renderOverlays();
+    return item;
+  }
+
+  function updateOverlayControls() {
+    const selected = overlays.find((item) => item.id === selectedOverlayId);
+    const stickerDelete = $("#stickerDelete", config);
+    const textDelete = $("#textDelete", config);
+    const textUpdate = $("#textUpdate", config);
+    if (stickerDelete) stickerDelete.disabled = !selected || selected.kind !== "sticker";
+    if (textDelete) textDelete.disabled = !selected || selected.kind !== "text";
+    if (textUpdate) textUpdate.disabled = !selected || selected.kind !== "text";
+    if (selected?.kind === "text") {
+      const field = $("#editorTextValue", config);
+      const color = $("#editorTextColor", config);
+      const size = $("#editorTextSize", config);
+      const weight = $("#editorTextWeight", config);
+      const opacity = $("#editorTextOpacity", config);
+      if (field) field.value = selected.value;
+      if (color) color.value = selected.color;
+      if (size) size.value = String(Math.round(selected.size * 100));
+      if (weight) weight.value = String(selected.weight);
+      if (opacity) opacity.value = String(Math.round(selected.opacity * 100));
+    }
+  }
+
+  async function makeOverlayPng() {
+    if (!overlays.length) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = sourceMeta.width;
+    canvas.height = sourceMeta.height;
+    const context = canvas.getContext("2d");
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    for (const item of overlays) {
+      const x = item.x * canvas.width;
+      const y = item.y * canvas.height;
+      const size = Math.max(item.kind === "sticker" ? 20 : 14, item.size * canvas.width);
+      context.font = item.kind === "sticker"
+        ? `${size}px "Segoe UI Emoji", "Apple Color Emoji", sans-serif`
+        : `${item.weight} ${size}px "Malgun Gothic", "Segoe UI", sans-serif`;
+      if (item.kind === "text") {
+        context.save();
+        context.globalAlpha = item.opacity;
+        context.lineWidth = Math.max(2, size / 10);
+        context.lineJoin = "round";
+        context.strokeStyle = "rgba(20,16,12,.9)";
+        context.fillStyle = item.color;
+        context.strokeText(item.value, x, y, canvas.width * .9);
+        context.fillText(item.value, x, y, canvas.width * .9);
+        context.restore();
+      } else context.fillText(item.value, x, y);
+    }
+    const blob = await new Promise((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("스티커·텍스트 이미지를 만들지 못했습니다.")), "image/png"));
+    return new Uint8Array(await blob.arrayBuffer());
   }
 
   function renderFileQueue() {
@@ -222,8 +405,16 @@
     sourceFile = file;
     sourceBytes = bytes;
     sourceMeta = meta;
+    originalFile = file;
+    originalBytes = new Uint8Array(bytes);
+    originalMeta = meta;
+    overlays = [];
+    selectedOverlayId = "";
+    renderOverlays();
+    setOriginalCollapsed(false);
     resultBlob = null;
-    editAgainButton.hidden = true;
+    addMoreEditButton.hidden = true;
+    editOriginalButton.hidden = true;
     resultPanel.hidden = true;
     resultFrameList.hidden = true;
     errorBox.hidden = true;
@@ -263,6 +454,7 @@
     livePreview.querySelector("img").src = originalGif.src;
     config.prepend(livePreview);
     updateEditPreview(name);
+    updateOverlayControls();
   }
 
   function updateEditPreview(name = selectedTool) {
@@ -327,6 +519,8 @@
     if (name === "reverse") controls = `<p class="tool-help">모든 프레임의 순서를 뒤집어 애니메이션을 역재생합니다. 현재 ${frames}프레임입니다.</p>`;
     if (name === "speed") controls = `<label>재생 속도 <output id="speedValue">1.0×</output><input id="speedRange" type="range" min="0.25" max="4" step="0.25" value="1" /></label><p class="tool-help">현재 ${duration.toFixed(2)}초 → <span id="speedDuration">${duration.toFixed(2)}초</span></p>`;
     if (name === "cut") controls = `<div class="field-grid"><label>시작 (초)<input id="cutStart" type="number" min="0" max="${duration}" step="0.01" value="0" /></label><label>끝 (초)<input id="cutEnd" type="number" min="0" max="${duration || 9999}" step="0.01" value="${duration.toFixed(2)}" /></label></div><p class="tool-help">선택한 시간 구간만 GIF로 저장합니다.</p>`;
+    if (name === "sticker") controls = `<p class="tool-help">스티커를 선택한 뒤 왼쪽 GIF 화면에서 드래그해 원하는 위치에 놓으세요.</p><div class="editor-sticker-palette">${["✨", "❤️", "😂", "😍", "👍", "🎉", "🌟", "🐱", "🐶", "🔥", "💖", "🥰"].map((emoji) => `<button type="button" data-sticker="${emoji}" aria-label="${emoji} 스티커 추가">${emoji}</button>`).join("")}</div><button type="button" class="btn cancel" id="stickerDelete" disabled>선택 스티커 삭제</button>`;
+    if (name === "text") controls = `<label>코멘트<input id="editorTextValue" type="text" maxlength="80" placeholder="GIF에 넣을 문구" /></label><div class="field-grid"><label>색상<input id="editorTextColor" type="color" value="#fffdf8" /></label><label>크기 (%)<input id="editorTextSize" type="range" min="5" max="35" value="12" /></label><label>굵기<select id="editorTextWeight"><option value="400">보통</option><option value="600">중간</option><option value="800" selected>굵게</option><option value="900">아주 굵게</option></select></label><label>투명도<input id="editorTextOpacity" type="range" min="10" max="100" value="100" /></label></div><div class="edit-choice"><button type="button" class="btn primary" id="textAdd">텍스트 추가</button><button type="button" class="btn cancel" id="textUpdate" disabled>선택 텍스트 수정</button><button type="button" class="btn cancel" id="textDelete" disabled>선택 텍스트 삭제</button></div><p class="tool-help">텍스트를 추가한 뒤 왼쪽 GIF 화면에서 드래그해 위치를 조정하세요.</p>`;
     return common + `<div class="tool-controls">${controls}</div>` + footer;
   }
 
@@ -372,6 +566,43 @@
       $("#cropX", config).value = String(Math.floor((sourceMeta.width - w) / 2));
       $("#cropY", config).value = String(Math.floor((sourceMeta.height - h) / 2));
     });
+    if (name === "sticker") {
+      config.querySelectorAll("[data-sticker]").forEach((button) => button.addEventListener("click", () => {
+        addOverlay("sticker", button.dataset.sticker);
+        updateOverlayControls();
+      }));
+      $("#stickerDelete", config).addEventListener("click", () => {
+        overlays = overlays.filter((item) => item.id !== selectedOverlayId);
+        selectedOverlayId = "";
+        renderOverlays(); updateOverlayControls();
+      });
+    }
+    if (name === "text") {
+      $("#textAdd", config).addEventListener("click", () => {
+        const value = $("#editorTextValue", config).value.trim();
+        if (!value) { message("먼저 GIF에 넣을 코멘트를 입력해 주세요."); return; }
+        addOverlay("text", value, {
+          color: $("#editorTextColor", config).value,
+          size: Number($("#editorTextSize", config).value) / 100,
+          weight: Number($("#editorTextWeight", config).value),
+          opacity: Number($("#editorTextOpacity", config).value) / 100,
+        });
+        updateOverlayControls(); message("텍스트를 추가했습니다. 왼쪽 GIF 화면에서 위치를 옮길 수 있습니다.", false);
+      });
+      $("#textUpdate", config).addEventListener("click", () => {
+        const selected = overlays.find((item) => item.id === selectedOverlayId && item.kind === "text");
+        if (!selected) return;
+        const value = $("#editorTextValue", config).value.trim();
+        if (!value) { message("텍스트를 입력해 주세요."); return; }
+        Object.assign(selected, { value, color: $("#editorTextColor", config).value, size: Number($("#editorTextSize", config).value) / 100, weight: Number($("#editorTextWeight", config).value), opacity: Number($("#editorTextOpacity", config).value) / 100 });
+        renderOverlays(); updateOverlayControls(); message("선택한 텍스트를 수정했습니다.", false);
+      });
+      $("#textDelete", config).addEventListener("click", () => {
+        overlays = overlays.filter((item) => item.id !== selectedOverlayId);
+        selectedOverlayId = "";
+        renderOverlays(); updateOverlayControls();
+      });
+    }
   }
 
   function collectOptions(name) {
@@ -419,14 +650,18 @@
     $("#editorPercent").textContent = "0%";
     fill.style.width = "0%";
     status.textContent = `${toolNames[name]} 준비 중`;
+    let storedToLibrary = false;
     try {
       const engine = await getEngine();
       const ext = name === "format" ? options.format : "gif";
       const out = `edited.${ext}`;
+      const overlayBytes = await makeOverlayPng();
       await engine.deleteFile("source.gif").catch(() => {});
       await engine.deleteFile(out).catch(() => {});
-      await engine.writeFile("source.gif", sourceBytes);
-      const args = makeArgs(options, out);
+      await engine.deleteFile("overlay.png").catch(() => {});
+      await engine.writeFile("source.gif", new Uint8Array(sourceBytes));
+      if (overlayBytes) await engine.writeFile("overlay.png", new Uint8Array(overlayBytes));
+      const args = makeArgs(options, out, Boolean(overlayBytes));
       const logs = [];
       const onLog = ({ message: line }) => {
         if (!line) return;
@@ -478,15 +713,25 @@
         await renderFrameGrid(resultBlob, resultFrames, $("#resultFramesCount"));
       }
       resultPanel.hidden = false;
-      if (name === "resize") $("#originalBody").hidden = true;
+      if (name === "resize") setOriginalCollapsed(true);
       saveConfig.hidden = false;
-      editAgainButton.hidden = resultType !== "image/gif";
+      addMoreEditButton.hidden = resultType !== "image/gif";
+      editOriginalButton.hidden = resultType !== "image/gif";
+      if (resultType === "image/gif") {
+        try {
+          await putEditedGif(resultBlob, resultName);
+          storedToLibrary = true;
+          status.textContent = "편집 완료 · 편집한 영상에 보관했습니다.";
+        } catch (storageError) {
+          status.textContent = "편집은 완료했지만 보관함 저장 공간이 부족합니다. 저장 버튼으로 파일을 저장해 주세요.";
+        }
+      }
       picker.hidden = true;
       config.hidden = true;
     $("#saveFilename").value = `${sourceFile.name.replace(/\.gif$/i, "")}_ed.${ext}`;
       $("#editorPercent").textContent = "100%";
       fill.style.width = "100%";
-      status.textContent = "편집 완료";
+      status.textContent = resultType === "image/gif" && storedToLibrary ? "편집 완료 · 편집한 영상에 보관했습니다." : "편집 완료";
       resultPanel.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (error) {
       if (thisJob !== job) return;
@@ -501,10 +746,11 @@
     }
   }
 
-  function makeArgs(options, out) {
+  function makeArgs(options, out, hasOverlay = false) {
     const args = ["-y", "-hide_banner", "-nostdin", "-i", "source.gif"];
     const filters = [];
-    let paletteGraph = "";
+    const paletteGraph = options.name === "downsize" && options.colors;
+    if (hasOverlay) args.push("-loop", "1", "-i", "overlay.png");
     if (options.name === "resize") filters.push(`scale=${options.width}:${options.height}:flags=lanczos`);
     if (options.name === "crop") {
       filters.push(`crop=${options.cropWidth}:${options.cropHeight}:${options.x}:${options.y}`);
@@ -516,10 +762,6 @@
       if (options.frames) {
         const sourceFps = sourceMeta.duration > 0 ? sourceMeta.frames / sourceMeta.duration : 15;
         filters.push(`fps=${Math.max(1, Math.floor(sourceFps * 0.7))}`);
-      }
-      if (options.colors) {
-        const prefilter = filters.length ? `${filters.join(",")},` : "";
-        paletteGraph = `[0:v]${prefilter}split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse[out]`;
       }
     }
     if (options.name === "rotate") {
@@ -533,8 +775,18 @@
     if (options.name === "reverse") filters.push("reverse");
     if (options.name === "speed") filters.push(`setpts=PTS/${options.speed}`);
     if (options.name === "cut") args.push("-ss", options.start.toFixed(3), "-t", (options.end - options.start).toFixed(3));
-    if (paletteGraph) args.push("-filter_complex", paletteGraph, "-map", "[out]");
-    else if (filters.length) args.push("-vf", filters.join(","));
+    if (paletteGraph || hasOverlay) {
+      const complex = [];
+      if (hasOverlay) complex.push("[0:v][1:v]overlay=shortest=1:format=auto[base]");
+      else complex.push("[0:v]null[base]");
+      complex.push(filters.length ? `[base]${filters.join(",")}[filtered]` : "[base]null[filtered]");
+      if (paletteGraph) {
+        complex.push("[filtered]split[paletteSource][gifSource]");
+        complex.push("[paletteSource]palettegen=max_colors=128[palette]");
+        complex.push("[gifSource][palette]paletteuse[out]");
+        args.push("-filter_complex", complex.join(";"), "-map", "[out]");
+      } else args.push("-filter_complex", `${complex.join(";")};[filtered]null[out]`, "-map", "[out]");
+    } else if (filters.length) args.push("-vf", filters.join(","));
     if (options.name === "format" && options.format === "mp4") args.push("-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart");
     if (options.name === "format" && options.format === "jpg") args.push("-frames:v", "1", "-q:v", "2");
     if (out.endsWith(".gif")) args.push("-loop", "0");
@@ -605,29 +857,43 @@
     }
   }
 
-  editAgainButton.addEventListener("click", async () => {
-    if (!resultBlob || resultType !== "image/gif") return;
-    const revised = new File([resultBlob], resultName, { type: "image/gif" });
-    const bytes = new Uint8Array(await revised.arrayBuffer());
-    const meta = readGifMeta(bytes);
-    if (!meta) return;
-    sourceFile = revised;
-    sourceBytes = bytes;
+  async function beginEditing(file, bytes, meta, label) {
+    sourceFile = file;
+    sourceBytes = new Uint8Array(bytes);
     sourceMeta = meta;
-    originalGif.src = URL.createObjectURL(revised);
-    $("#originalMeta").textContent = `${revised.name} · ${humanBytes(revised.size)}`;
-    $("#originalInfo").innerHTML = metaMarkup(meta, revised.size);
-    $("#saveFilename").value = `${revised.name.replace(/\.gif$/i, "")}_ed.gif`;
+    originalGif.src = URL.createObjectURL(file);
+    $("#originalMeta").textContent = `${file.name} · ${humanBytes(file.size)}`;
+    $("#originalInfo").innerHTML = metaMarkup(meta, file.size);
+    setOriginalCollapsed(false);
+    $("#saveFilename").value = `${file.name.replace(/\.gif$/i, "")}_ed.gif`;
+    overlays = [];
+    selectedOverlayId = "";
+    renderOverlays();
     resultPanel.hidden = true;
     saveConfig.hidden = true;
+    addMoreEditButton.hidden = true;
+    editOriginalButton.hidden = true;
     picker.hidden = false;
     config.hidden = true;
     picker.querySelectorAll("button").forEach((button) => button.classList.remove("selected"));
-    selectTool(selectedTool || "resize");
-    status.textContent = "편집본을 다시 수정할 수 있습니다";
+    status.textContent = label;
     setEditorBusy(true);
-    await renderFrameGrid(revised, originalFrames, $("#originalFramesCount"));
-    setEditorBusy(false);
+    try { await renderFrameGrid(file, originalFrames, $("#originalFramesCount")); }
+    finally { setEditorBusy(false); }
+    selectTool(selectedTool || "resize");
+  }
+
+  addMoreEditButton.addEventListener("click", async () => {
+    if (!resultBlob || resultType !== "image/gif") return;
+    const edited = new File([resultBlob], resultName, { type: "image/gif" });
+    const bytes = new Uint8Array(await edited.arrayBuffer());
+    const meta = readGifMeta(bytes);
+    if (meta) await beginEditing(edited, bytes, meta, "편집한 GIF에서 추가 편집을 이어갑니다.");
+  });
+
+  editOriginalButton.addEventListener("click", async () => {
+    if (!originalFile || !originalBytes || !originalMeta) return;
+    await beginEditing(originalFile, originalBytes, originalMeta, "원본 GIF를 다시 불러와 편집합니다.");
   });
 
   $("#gifPick").addEventListener("click", () => { addingMoreFiles = false; input.click(); });
@@ -670,14 +936,69 @@
     }
     if (rotation || flip) updateEditPreview();
   });
-  config.addEventListener("input", () => updateEditPreview());
-  config.addEventListener("change", () => updateEditPreview());
+  function syncSelectedText(event) {
+    if (selectedTool !== "text") { updateEditPreview(); return; }
+    const selected = overlays.find((item) => item.id === selectedOverlayId && item.kind === "text");
+    if (selected) {
+      if (event.target.id === "editorTextValue") selected.value = event.target.value;
+      if (event.target.id === "editorTextColor") selected.color = event.target.value;
+      if (event.target.id === "editorTextSize") selected.size = Number(event.target.value) / 100;
+      if (event.target.id === "editorTextWeight") selected.weight = Number(event.target.value);
+      if (event.target.id === "editorTextOpacity") selected.opacity = Number(event.target.value) / 100;
+      renderOverlays();
+    }
+    updateEditPreview();
+  }
+  config.addEventListener("input", syncSelectedText);
+  config.addEventListener("change", syncSelectedText);
+  overlayLayer.addEventListener("pointerdown", (event) => {
+    const node = event.target.closest("[data-overlay-id]");
+    if (!node) return;
+    event.preventDefault();
+    selectedOverlayId = node.dataset.overlayId;
+    const item = overlays.find((entry) => entry.id === selectedOverlayId);
+    if (!item) return;
+    overlayDrag = { id: item.id };
+    renderOverlays();
+    updateOverlayControls();
+    const selectedNode = overlayLayer.querySelector(`[data-overlay-id="${item.id}"]`);
+    overlayLayer.setPointerCapture?.(event.pointerId);
+  });
+  overlayLayer.addEventListener("pointermove", (event) => {
+    if (!overlayDrag) return;
+    const item = overlays.find((entry) => entry.id === overlayDrag.id);
+    if (!item) return;
+    const rect = overlayLayer.getBoundingClientRect();
+    item.x = Math.min(0.98, Math.max(0.02, (event.clientX - rect.left) / rect.width));
+    item.y = Math.min(0.98, Math.max(0.02, (event.clientY - rect.top) / rect.height));
+    renderOverlays();
+  });
+  overlayLayer.addEventListener("pointerup", () => { overlayDrag = null; });
+  overlayLayer.addEventListener("pointercancel", () => { overlayDrag = null; });
   document.querySelectorAll(".panel-toggle").forEach((button) => button.addEventListener("click", () => {
+    if (button.dataset.target === "originalBody") { setOriginalCollapsed(!$("#originalBody").hidden); return; }
     const body = $(button.dataset.target);
     body.hidden = !body.hidden;
     button.textContent = body.hidden ? "+" : "−";
+    button.setAttribute("aria-expanded", String(!body.hidden));
   }));
   $("#saveResult").addEventListener("click", saveResult);
   $("#resultDownload").addEventListener("click", () => saveResult(resultName));
+  const libraryToggle = $("#editedLibraryToggle");
+  libraryToggle.addEventListener("click", async () => {
+    const opening = editedLibrary.hidden;
+    editedLibrary.hidden = !opening;
+    workspace.hidden = opening;
+    drop.hidden = opening;
+    fileQueue.hidden = opening || editorFiles.length < 2;
+    libraryToggle.textContent = opening ? "편집기로 돌아가기" : "편집한 영상";
+    if (opening) await renderEditedLibrary();
+  });
+  $("#backToEditor").addEventListener("click", () => {
+    editedLibrary.hidden = true;
+    workspace.hidden = !sourceFile;
+    drop.hidden = Boolean(sourceFile);
+    libraryToggle.textContent = "편집한 영상";
+  });
   $("#speedRange")?.addEventListener("input", () => {});
 })();
