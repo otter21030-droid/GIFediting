@@ -76,7 +76,7 @@ async function addWebmDuration(blob, seconds) {
   output.set(bytes.subarray(0, info.data));
   output.set(writeEbmlSize(info.size + duration.length, info.sizeLength), infoOffset + info.idLength);
   output.set(bytes.subarray(info.data), info.data + duration.length);
-  output.set(duration, infoEnd);
+  output.set(duration, infoEnd + duration.length);
   if (!segment.unknown) output.set(writeEbmlSize(segment.size + duration.length, segmentOffset + segment.idLength + segment.sizeLength - (segmentOffset + segment.idLength)), segmentOffset + segment.idLength);
   return new File([output], "regression_clip.webm", { type: "video/webm" });
 }
