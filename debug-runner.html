@@ -31,6 +31,55 @@ function inject(win, selector, file) {
   input.files = transfer.files;
   input.dispatchEvent(new win.Event("change", { bubbles: true }));
 }
+function readEbmlHeader(bytes, offset) {
+  let idLength = 1;
+  while (idLength <= 4 && !(bytes[offset] & (0x80 >> (idLength - 1)))) idLength += 1;
+  let sizeLength = 1;
+  while (sizeLength <= 8 && !(bytes[offset + idLength] & (0x80 >> (sizeLength - 1)))) sizeLength += 1;
+  let size = bytes[offset + idLength] & (0xff >> sizeLength);
+  for (let i = 1; i < sizeLength; i += 1) size = size * 256 + bytes[offset + idLength + i];
+  const sizeStart = offset + idLength;
+  const payloadMask = 0xff >> sizeLength;
+  const unknown = (bytes[sizeStart] & payloadMask) === payloadMask
+    && Array.from(bytes.subarray(sizeStart + 1, sizeStart + sizeLength)).every((value) => value === 0xff);
+  return { idLength, sizeLength, size, data: offset + idLength + sizeLength, unknown };
+}
+function writeEbmlSize(value, length) {
+  const bytes = new Uint8Array(length);
+  let remaining = value;
+  for (let i = length - 1; i >= 0; i -= 1) { bytes[i] = remaining & 255; remaining = Math.floor(remaining / 256); }
+  bytes[0] |= 1 << (8 - length);
+  return bytes;
+}
+async function addWebmDuration(blob, seconds) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let segmentOffset = -1;
+  for (let i = 0; i < bytes.length - 4; i += 1) {
+    if (bytes[i] === 0x18 && bytes[i + 1] === 0x53 && bytes[i + 2] === 0x80 && bytes[i + 3] === 0x67) { segmentOffset = i; break; }
+  }
+  if (segmentOffset < 0) throw new Error("테스트 WebM의 Segment를 찾지 못했습니다.");
+  const segment = readEbmlHeader(bytes, segmentOffset);
+  let infoOffset = -1;
+  for (let offset = segment.data; offset + 4 < bytes.length;) {
+    const element = readEbmlHeader(bytes, offset);
+    if (bytes[offset] === 0x15 && bytes[offset + 1] === 0x49 && bytes[offset + 2] === 0xa9 && bytes[offset + 3] === 0x66) { infoOffset = offset; break; }
+    if (element.unknown || element.data <= offset || element.data + element.size > bytes.length) break;
+    offset = element.data + element.size;
+  }
+  if (infoOffset < 0) throw new Error("테스트 WebM의 Info를 찾지 못했습니다.");
+  const info = readEbmlHeader(bytes, infoOffset);
+  const duration = new Uint8Array(11);
+  duration.set([0x44, 0x89, 0x88]);
+  new DataView(duration.buffer).setFloat64(3, seconds * 1000, false);
+  const infoEnd = info.data + info.size;
+  const output = new Uint8Array(bytes.length + duration.length);
+  output.set(bytes.subarray(0, info.data + info.sizeLength));
+  output.set(writeEbmlSize(info.size + duration.length, info.sizeLength), infoOffset + info.idLength);
+  output.set(bytes.subarray(info.data), info.data + duration.length);
+  output.set(duration, infoEnd);
+  if (!segment.unknown) output.set(writeEbmlSize(segment.size + duration.length, segmentOffset + segment.idLength + segment.sizeLength - (segmentOffset + segment.idLength)), segmentOffset + segment.idLength);
+  return new File([output], "regression_clip.webm", { type: "video/webm" });
+}
 async function makeVideo() {
   const canvas = document.createElement("canvas");
   canvas.width = 480; canvas.height = 270;
@@ -54,13 +103,14 @@ async function makeVideo() {
   recorder.start(100);
   await new Promise((resolve) => setTimeout(resolve, 4200));
   clearInterval(draw); recorder.stop(); stream.getTracks().forEach((track) => track.stop()); await finished;
-  return new File(chunks, "regression_clip.webm", { type: "video/webm" });
+  return addWebmDuration(new Blob(chunks, { type: "video/webm" }), 4.2);
 }
 async function generateAndLoad(win, videoFile) {
   inject(win, "#fileInput", videoFile);
-  await waitFor(() => !win.document.querySelector("#convertBtn").disabled || !win.document.querySelector("#notice").hidden, "동영상 분석");
+  await waitFor(() => !win.document.querySelector("#details").hidden || !win.document.querySelector("#notice").hidden, "동영상 분석", 180000);
   assert(!win.document.querySelector("#details").hidden, "지원 동영상 분석 후 편집 설정 표시");
   assert(win.document.querySelector("#metaDuration").textContent !== "-", "동영상 메타 정보 표시");
+  assert(!win.document.querySelector("#convertBtn").disabled, "GIF 변환 버튼 활성화");
 }
 async function waitDone(win, label) {
   await waitFor(() => !win.document.querySelector("#downloadBtn").disabled && win.document.querySelector("#progressTrack").getAttribute("aria-valuenow") === "100", label, 120000);
