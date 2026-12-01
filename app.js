@@ -109,12 +109,16 @@ const phaseLabel = document.querySelector("#phaseLabel");
 const percentLabel = document.querySelector("#percentLabel");
 const progressTrack = document.querySelector("#progressTrack");
 const progressFill = document.querySelector("#progressFill");
+const stopBtn = document.querySelector("#stopBtn");
+const cancelBtn = document.querySelector("#cancelBtn");
+const resumeBtn = document.querySelector("#resumeBtn");
 const downloadBtn = document.querySelector("#downloadBtn");
 const saveName = document.querySelector("#saveName");
 const filmstrip = document.querySelector("#filmstrip");
 const currentThumb = document.querySelector("#currentThumb");
 const currentCaption = document.querySelector("#currentCaption");
 const batchQueueElement = document.querySelector("#batchQueue");
+const visibleThumbIndexes = new Set();
 
 const meta = {
   name: document.querySelector("#metaName"),
@@ -141,6 +145,7 @@ let texts = [];
 let selectedText = null;
 let current = null;
 let busy = false;
+let paused = false;
 let dragDepth = 0;
 let cropDrag = null;
 let browserMode = false;
@@ -459,6 +464,7 @@ function resetWork(saveAs) {
   setProgress(0, "준비");
   workCaption.textContent = "프레임을 자르는 동안 아래에 미리보기가 쌓입니다.";
   filmstrip.replaceChildren();
+  visibleThumbIndexes.clear();
   currentThumb.removeAttribute("src");
   currentThumb.classList.remove("is-on");
   currentThumb.alt = "";
@@ -470,11 +476,73 @@ function resetWork(saveAs) {
   gifResult.removeAttribute("src");
 }
 
+function setRunButtons(running) {
+  stopBtn.hidden = !running;
+  cancelBtn.hidden = !running && !paused;
+  stopBtn.disabled = false;
+  cancelBtn.disabled = false;
+  resumeBtn.hidden = !paused;
+}
+
+function clearSelectedVideo() {
+  if (current?.sourceUrl) URL.revokeObjectURL(current.sourceUrl);
+  current = null;
+  paused = false;
+  details.hidden = true;
+  work.hidden = true;
+  gifPreview.hidden = true;
+  gifResult.removeAttribute("src");
+  filmstrip.replaceChildren();
+  visibleThumbIndexes.clear();
+  currentThumb.removeAttribute("src");
+  currentThumb.classList.remove("is-on");
+  cropRect.hidden = true;
+  poster.pause();
+  poster.removeAttribute("src");
+  poster.removeAttribute("poster");
+  poster.load();
+  fileInput.value = "";
+  stickers = [];
+  texts = [];
+  selectedSticker = null;
+  selectedText = null;
+  queuedVideoFiles = [];
+  batchQueueElement.replaceChildren();
+  batchQueueElement.hidden = true;
+  dropTitle.textContent = "동영상 파일을 여기에 놓으세요";
+  dropStatus.textContent = "한 번에 하나의 파일만 불러옵니다.";
+  convertBtn.disabled = true;
+  convertBtn.textContent = "GIF로 변환";
+  pickBtn.disabled = false;
+  dropzone.classList.remove("is-busy");
+  for (const button of document.querySelectorAll(".choice, #sizeChoices button, #qualityChoices button, #aspectChoices button")) button.disabled = false;
+  trimStart.disabled = false;
+  trimEnd.disabled = false;
+  trimStartText.disabled = false;
+  trimEndText.disabled = false;
+  loopToggle.disabled = false;
+  stickerSize.disabled = false;
+  stickerPalette.disabled = false;
+  stickerDelete.disabled = false;
+  textInput.disabled = false;
+  textAdd.disabled = false;
+  textSize.disabled = false;
+  textColor.disabled = false;
+  textWeight.disabled = false;
+  textOpacity.disabled = false;
+  resumeBtn.hidden = true;
+  setRunButtons(false);
+  refreshOverlaySelection();
+  showStudio();
+}
+
 function addThumb(src, index) {
   currentThumb.src = src;
   currentThumb.alt = `${index}번째 프레임 미리보기`;
   currentThumb.classList.add("is-on");
   currentCaption.textContent = `${index}번째 프레임`;
+  if (visibleThumbIndexes.has(index)) return;
+  visibleThumbIndexes.add(index);
   const image = document.createElement("img");
   image.src = src;
   image.alt = `${index}번째 GIF 프레임`;
@@ -664,6 +732,10 @@ async function readSSE(response, onEvent) {
 }
 
 async function handleFile(file) {
+  if (paused) {
+    dropStatus.textContent = "계속 진행하거나 취소한 뒤 다른 파일을 선택할 수 있습니다.";
+    return;
+  }
   if (!file || busy) {
     if (busy) dropStatus.textContent = "변환이 끝난 뒤 다른 파일을 선택할 수 있습니다.";
     return;
@@ -772,7 +844,7 @@ function phaseText(event) {
   return `프레임 추출 ${event.frame || 0}${event.total ? ` / ${event.total}` : ""}`;
 }
 
-async function startConvert() {
+async function startConvert(resume = false) {
   if (!current || busy) return;
   const earlyRange = clipRange();
   if (earlyRange.span <= 0) {
@@ -792,6 +864,8 @@ async function startConvert() {
   trimEndText.disabled = true;
   loopToggle.disabled = true;
   stickerSize.disabled = true;
+  stickerPalette.disabled = true;
+  stickerDelete.disabled = true;
   textInput.disabled = true;
   textAdd.disabled = true;
   textUpdate.disabled = true;
@@ -800,8 +874,16 @@ async function startConvert() {
   textColor.disabled = true;
   textWeight.disabled = true;
   textOpacity.disabled = true;
-  resetWork(current.downloadName);
-  setProgress(0, "프레임 추출 준비");
+  paused = false;
+  resumeBtn.hidden = true;
+  setRunButtons(false);
+  if (resume) {
+    work.hidden = false;
+    workCaption.textContent = "중단한 작업 단계부터 변환을 이어갑니다.";
+  } else {
+    resetWork(current.downloadName);
+    setProgress(0, "프레임 추출 준비");
+  }
   const range = earlyRange;
   let outcome = "done";
   try {
@@ -815,6 +897,7 @@ async function startConvert() {
       } else if (event.type === "thumb") {
         addThumb(event.url || api(`/api/frame/${encodeURIComponent(current.id)}/${event.name}?v=${event.index}`), event.index);
       } else if (event.type === "done") {
+        outcome = "done";
         setProgress(100, "변환 완료");
         workCaption.textContent = `${event.width} × ${event.height} · ${event.frames.toLocaleString("ko-KR")}프레임 · ${event.sizeLabel}${event.storageWarning ? ` · ${event.storageWarning}` : ""}`;
         if (event.outputLabel) setText(meta.output, event.outputLabel);
@@ -834,10 +917,17 @@ async function startConvert() {
         setProgress(Number(progressTrack.getAttribute("aria-valuenow")) || 0, "변환 실패");
         workCaption.textContent = event.message || "변환에 실패했습니다. 설정을 바꾸거나 다시 시도해 주세요.";
         throw new Error(event.message);
+      } else if (event.type === "paused") {
+        outcome = "paused";
+        phaseLabel.textContent = "변환을 중단했습니다";
+        workCaption.textContent = "현재 단계의 진행 상태를 보관했습니다. 계속 진행을 누르면 이어서 변환합니다.";
+        downloadBtn.disabled = true;
+      } else if (event.type === "cancelled") {
+        outcome = "cancelled";
       }
     };
     if (browserMode) {
-      await GifBrowser.convert({
+      const conversion = GifBrowser.convert({
         id: current.id,
         width: selectedWidth,
         colors: selectedColors,
@@ -850,6 +940,8 @@ async function startConvert() {
         loop: loopToggle.checked,
         overlay,
       }, handle);
+      setRunButtons(true);
+      await conversion;
     } else {
     const response = await fetch(api("/api/convert"), {
       method: "POST",
@@ -873,8 +965,10 @@ async function startConvert() {
       const payload = await response.json().catch(() => ({}));
       throw new Error(payload.message || "변환을 시작하지 못했습니다.");
     }
+    setRunButtons(true);
     await readSSE(response, handle);
     }
+    if (outcome === "cancelled") clearSelectedVideo();
   } catch (error) {
     if (outcome === "done") {
       downloadBtn.disabled = true;
@@ -884,7 +978,9 @@ async function startConvert() {
     }
   } finally {
     busy = false;
-    pickBtn.disabled = false;
+    paused = outcome === "paused";
+    setRunButtons(false);
+    pickBtn.disabled = paused;
     convertBtn.disabled = !current;
     dropzone.classList.remove("is-busy");
     trimStart.disabled = false;
@@ -893,6 +989,8 @@ async function startConvert() {
     trimEndText.disabled = false;
     loopToggle.disabled = false;
     stickerSize.disabled = false;
+    stickerPalette.disabled = false;
+    stickerDelete.disabled = false;
     textInput.disabled = false;
     textAdd.disabled = false;
     textSize.disabled = false;
@@ -903,8 +1001,64 @@ async function startConvert() {
     for (const button of document.querySelectorAll("#sizeChoices button, #qualityChoices button, #aspectChoices button")) {
       button.disabled = false;
     }
+    if (paused) {
+      pickBtn.disabled = true;
+      convertBtn.disabled = true;
+      trimStart.disabled = true;
+      trimEnd.disabled = true;
+      trimStartText.disabled = true;
+      trimEndText.disabled = true;
+      loopToggle.disabled = true;
+      stickerSize.disabled = true;
+      stickerPalette.disabled = true;
+      stickerDelete.disabled = true;
+      textInput.disabled = true;
+      textAdd.disabled = true;
+      textUpdate.disabled = true;
+      textDelete.disabled = true;
+      textSize.disabled = true;
+      textColor.disabled = true;
+      textWeight.disabled = true;
+      textOpacity.disabled = true;
+      for (const button of document.querySelectorAll(".choice, #sizeChoices button, #qualityChoices button, #aspectChoices button")) button.disabled = true;
+    }
+    resumeBtn.hidden = !paused;
   }
 }
+
+resumeBtn.addEventListener("click", () => startConvert(true));
+
+async function halt(action) {
+  if (!current || !(busy || paused)) return;
+  stopBtn.disabled = true;
+  cancelBtn.disabled = true;
+  phaseLabel.textContent = action === "stop" ? "중단하는 중" : "취소하는 중";
+  try {
+    if (browserMode) {
+      const active = GifBrowser.control(action);
+      if (!active && action === "cancel") clearSelectedVideo();
+      else if (!active) {
+        stopBtn.disabled = false;
+        cancelBtn.disabled = false;
+      }
+      return;
+    }
+    const response = await fetch(api("/api/control"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: current.id, action }),
+    });
+    if (!response.ok) throw new Error("control request failed");
+    if (action === "cancel" && !busy) clearSelectedVideo();
+  } catch (error) {
+    stopBtn.disabled = false;
+    cancelBtn.disabled = false;
+    workCaption.textContent = action === "stop" ? "중단 요청을 보내지 못했습니다." : "취소 요청을 보내지 못했습니다.";
+  }
+}
+
+stopBtn.addEventListener("click", () => halt("stop"));
+cancelBtn.addEventListener("click", () => halt("cancel"));
 
 function showStudio() {
   libraryView.hidden = true;

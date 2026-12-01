@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8" />
+<title>GIF Studio Regression Run</title>
+<style>body{font:15px Segoe UI,sans-serif;background:#f7f2e9;color:#302a25;padding:24px}#state{white-space:pre-wrap;background:white;padding:16px;border-radius:12px;min-height:200px}iframe{position:absolute;width:2px;height:2px;left:-100px;top:-100px;border:0}</style>
+<h1>GIF Studio 자동 회귀 확인</h1>
+<pre id="state">테스트 준비 중…</pre>
+<iframe id="generator" src="/index.html"></iframe>
+<iframe id="editor" src="/editor.html"></iframe>
+<script>
+const output = document.querySelector("#state");
+const results = [];
+function log(text) { results.push(text); output.textContent = results.join("\n"); }
+function assert(ok, text) { log(`${ok ? "PASS" : "FAIL"} · ${text}`); if (!ok) throw new Error(text); }
+function waitFor(test, label, timeout = 90000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      try {
+        if (test()) { clearInterval(timer); resolve(); }
+        else if (Date.now() - started > timeout) { clearInterval(timer); reject(new Error(`시간 초과 · ${label}`)); }
+      } catch (error) { clearInterval(timer); reject(error); }
+    }, 40);
+  });
+}
+function inject(win, selector, file) {
+  const input = win.document.querySelector(selector);
+  const sameRealmFile = file instanceof win.File ? file : new win.File([file], file.name, { type: file.type });
+  const transfer = new win.DataTransfer();
+  transfer.items.add(sameRealmFile);
+  input.files = transfer.files;
+  input.dispatchEvent(new win.Event("change", { bubbles: true }));
+}
+async function makeVideo() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 480; canvas.height = 270;
+  const context = canvas.getContext("2d");
+  const stream = canvas.captureStream(12);
+  const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp8") ? "video/webm;codecs=vp8" : "video/webm";
+  const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 700000 });
+  const chunks = [];
+  recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+  const finished = new Promise((resolve, reject) => { recorder.onstop = resolve; recorder.onerror = () => reject(recorder.error); });
+  let frame = 0;
+  const draw = setInterval(() => {
+    const hue = frame * 8 % 360;
+    context.fillStyle = `hsl(${hue} 70% 48%)`;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillStyle = "#fff";
+    context.font = "bold 42px sans-serif";
+    context.fillText(`Frame ${frame++}`, 28, 80);
+    context.beginPath(); context.arc(80 + (frame * 21) % 300, 170, 38, 0, Math.PI * 2); context.fill();
+  }, 80);
+  recorder.start(100);
+  await new Promise((resolve) => setTimeout(resolve, 4200));
+  clearInterval(draw); recorder.stop(); stream.getTracks().forEach((track) => track.stop()); await finished;
+  return new File(chunks, "regression_clip.webm", { type: "video/webm" });
+}
+async function generateAndLoad(win, videoFile) {
+  inject(win, "#fileInput", videoFile);
+  await waitFor(() => !win.document.querySelector("#convertBtn").disabled || !win.document.querySelector("#notice").hidden, "동영상 분석");
+  assert(!win.document.querySelector("#details").hidden, "지원 동영상 분석 후 편집 설정 표시");
+  assert(win.document.querySelector("#metaDuration").textContent !== "-", "동영상 메타 정보 표시");
+}
+async function waitDone(win, label) {
+  await waitFor(() => !win.document.querySelector("#downloadBtn").disabled && win.document.querySelector("#progressTrack").getAttribute("aria-valuenow") === "100", label, 120000);
+}
+async function startGenerator(win, videoFile, resumeAt) {
+  win.document.querySelector("#convertBtn").click();
+  await waitFor(() => !win.document.querySelector("#stopBtn").hidden && Number(win.document.querySelector("#progressTrack").getAttribute("aria-valuenow")) >= resumeAt, "중단 지점 도달", 90000);
+  win.document.querySelector("#stopBtn").click();
+  await waitFor(() => !win.document.querySelector("#resumeBtn").hidden, "중단 완료 및 계속 진행 버튼", 30000);
+  assert(Number(win.document.querySelector("#progressTrack").getAttribute("aria-valuenow")) < 100, "중단 상태의 진행률 유지");
+  win.document.querySelector("#resumeBtn").click();
+  await waitDone(win, "변환 완료");
+  assert(win.document.querySelectorAll("#filmstrip img").length > 0, "프레임 미리보기 생성");
+  const source = win.document.querySelector("#gifResult").src;
+  const blob = await win.fetch(source).then((response) => response.blob());
+  const signature = new Uint8Array(await blob.slice(0, 6).arrayBuffer());
+  assert(String.fromCharCode(...signature).startsWith("GIF8"), "다운로드 가능한 GIF 시그니처 확인");
+  return blob;
+}
+async function runEditorTool(win, gifFile, tool, configure = () => {}) {
+  inject(win, "#gifFile", gifFile);
+  await waitFor(() => win.document.querySelector("#editorWorkspace").hidden === false && win.document.querySelector("#originalFrames").children.length > 0, `${tool} 원본 준비`, 120000);
+  const pickerButton = win.document.querySelector(`[data-tool="${tool}"]`);
+  assert(Boolean(pickerButton), `${tool} 도구 버튼 존재`);
+  pickerButton.click();
+  await waitFor(() => !win.document.querySelector("#toolConfig").hidden, `${tool} 설정 패널 표시`);
+  configure(win);
+  win.document.querySelector("#toolConfig [data-go]").click();
+  await waitFor(() => win.document.querySelector("#editorStatus").textContent === "편집 완료" || !win.document.querySelector("#editorError").hidden, `${tool} 편집 결과`, 120000);
+  const failed = !win.document.querySelector("#editorError").hidden;
+  assert(!failed, `${tool} 변환 성공${failed ? `: ${win.document.querySelector("#editorError").textContent}` : ""}`);
+  assert(!win.document.querySelector("#resultPanel").hidden, `${tool} 결과 미리보기 표시`);
+  return win.document.querySelector("#saveFilename").value;
+}
+async function run() {
+  try {
+    const genFrame = document.querySelector("#generator");
+    const editFrame = document.querySelector("#editor");
+    await Promise.all([new Promise((resolve) => genFrame.onload = resolve), new Promise((resolve) => editFrame.onload = resolve)]);
+    const win = genFrame.contentWindow;
+    const ewin = editFrame.contentWindow;
+    await waitFor(() => win.document.querySelector("#libraryBtn") && ewin.document.querySelector("#gifPick"), "앱 초기화");
+    const videoFile = await makeVideo();
+    log(`테스트 동영상 준비 · ${videoFile.size} bytes`);
+    await generateAndLoad(win, videoFile);
+    assert(!win.document.querySelector("#dropzone").hidden, "파일 입력 영역 유지");
+    assert(win.document.querySelector("#metaResolution").textContent.includes("480"), "해상도 메타 정보 확인");
+    const stopGif = await startGenerator(win, videoFile, 25);
+    log(`첫 GIF 크기 · ${stopGif.size} bytes`);
+    win.document.querySelector("#convertBtn").click();
+    await waitFor(() => !win.document.querySelector("#stopBtn").hidden && Number(win.document.querySelector("#progressTrack").getAttribute("aria-valuenow")) >= 25, "취소 지점 도달");
+    win.document.querySelector("#cancelBtn").click();
+    await waitFor(() => win.document.querySelector("#details").hidden && win.document.querySelector("#convertBtn").disabled, "취소 후 파일 선택 화면", 30000);
+    assert(win.document.querySelector("#dropTitle").textContent.includes("동영상 파일"), "취소 후 새 동영상 선택 안내");
+    await generateAndLoad(win, videoFile);
+    const gif = await startGenerator(win, videoFile, 25);
+    log(`재선택 이후 GIF 크기 · ${gif.size} bytes`);
+
+    const gifFile = new ewin.File([gif], "regression_clip.gif", { type: "image/gif" });
+    const firstName = await runEditorTool(ewin, gifFile, "resize", (frame) => {
+      const x = frame.document.querySelector("#resizeX"); x.value = String(Math.max(Number(x.min), 160)); x.dispatchEvent(new frame.Event("input", { bubbles: true }));
+    });
+    assert(firstName.startsWith("Resized_regression_clip"), "Resize 기본 저장 파일명");
+    assert(ewin.document.querySelector("#originalFrames").children.length > 0, "원본 프레임 격자 생성");
+    assert(Number.parseFloat(ewin.getComputedStyle(ewin.document.querySelector("#originalFrames")).maxHeight) <= 422, "프레임 목록 5행 높이 제한");
+    let savedName = "";
+    let savedBytes = 0;
+    ewin.showSaveFilePicker = async (options) => {
+      savedName = options.suggestedName;
+      return { createWritable: async () => ({ write: async (blob) => { savedBytes = blob.size; }, close: async () => {} }) };
+    };
+    ewin.document.querySelector("#saveResult").click();
+    await waitFor(() => savedBytes > 0, "편집본 저장");
+    assert(savedName === "regression_clip_ed.gif", "저장 기본 파일명 원본_ed.gif");
+
+    const tests = [
+      ["crop", (f) => { f.document.querySelector("#cropRatio").value = "1:1"; f.document.querySelector("#cropRatio").dispatchEvent(new f.Event("change", { bubbles: true })); }],
+      ["downsize", (f) => { f.document.querySelector("#downFrames").checked = true; f.document.querySelector("#downColors").checked = true; }],
+      ["format", (f) => { f.document.querySelector("#convertFormat").value = "mp4"; }],
+      ["format", (f) => { f.document.querySelector("#convertFormat").value = "jpg"; }],
+      ["rotate", (f) => f.document.querySelector('[data-rotation="90"]').click()],
+      ["optimize", () => {}],
+      ["reverse", () => {}],
+      ["speed", (f) => { f.document.querySelector("#speedRange").value = "2"; }],
+      ["cut", (f) => { f.document.querySelector("#cutStart").value = "0.25"; f.document.querySelector("#cutEnd").value = "3.5"; }],
+    ];
+    for (const [tool, configure] of tests) await runEditorTool(ewin, gifFile, tool, configure);
+    const wrong = new ewin.File(["wrong"], "not-gif.txt", { type: "text/plain" });
+    inject(ewin, "#gifFile", wrong);
+    await waitFor(() => !ewin.document.querySelector("#gifAlert").hidden, "잘못된 파일 형식 안내");
+    assert(ewin.document.querySelector("#gifAlert").textContent.includes("GIF"), "GIF 외 형식 안내 표시");
+    log("모든 자동 회귀 확인을 마쳤습니다.");
+  } catch (error) {
+    log(`테스트 중단 · ${error.stack || error.message || error}`);
+  }
+}
+run();
+</script>
+</html>

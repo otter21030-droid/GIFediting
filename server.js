@@ -542,9 +542,17 @@ async function convert(job, options, res) {
   const rate = filtered.rate;
   const clipDuration = options.span;
   const expected = Math.max(1, Math.round(clipDuration * rate));
-  fs.rmSync(job.framesDir, { recursive: true, force: true });
-  fs.mkdirSync(job.framesDir, { recursive: true });
-  if (fs.existsSync(job.gifPath)) fs.rmSync(job.gifPath);
+  const resume = job.resume && job.resume.signature === options.resumeSignature ? job.resume : null;
+  let phase = resume?.phase || "extract";
+  if (phase === "palette" && listFrames(job.framesDir).length === 0) phase = "extract";
+  if (phase === "encode" && (!listFrames(job.framesDir).length || !fs.existsSync(path.join(job.dir, "palette.png")))) phase = "palette";
+  if (phase === "extract") {
+    fs.rmSync(job.framesDir, { recursive: true, force: true });
+    fs.mkdirSync(job.framesDir, { recursive: true });
+    fs.rmSync(path.join(job.dir, "palette.png"), { force: true });
+  }
+  fs.rmSync(job.gifPath, { force: true });
+  job.resume = { signature: options.resumeSignature, phase };
 
   job.status = "running";
   job.gifReady = false;
@@ -571,7 +579,7 @@ async function convert(job, options, res) {
   };
 
   const timer = setInterval(() => {
-    if (scanning || res.writableEnded || job.control) return;
+    if (phase !== "extract" || scanning || res.writableEnded || job.control) return;
     scanning = true;
     try {
       const names = emitStableThumbs(job, res, known, expected, sizes, false);
@@ -592,40 +600,50 @@ async function convert(job, options, res) {
   };
 
   try {
-    const extractArgs = [
+    let names;
+    if (phase === "extract") {
+      const extractArgs = [
       "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
       "-i", job.inputPath,
-    ];
-    if (options.overlayPath) extractArgs.push("-i", options.overlayPath);
-    if (!options.full) {
-      extractArgs.push("-ss", options.start.toFixed(3), "-t", options.span.toFixed(3));
-    }
-    extractArgs.push("-an", "-sn", "-dn", "-progress", "pipe:1");
-    if (options.overlayPath) {
-      extractArgs.push(
-        "-filter_complex",
-        `[0:v]${filtered.vf}[base];[1:v][base]scale2ref[ov][base2];[base2][ov]overlay=0:0:format=auto`,
-      );
+      ];
+      if (options.overlayPath) extractArgs.push("-i", options.overlayPath);
+      if (!options.full) extractArgs.push("-ss", options.start.toFixed(3), "-t", options.span.toFixed(3));
+      extractArgs.push("-an", "-sn", "-dn", "-progress", "pipe:1");
+      if (options.overlayPath) {
+        extractArgs.push(
+          "-filter_complex",
+          `[0:v]${filtered.vf}[base];[1:v][base]scale2ref[ov][base2];[base2][ov]overlay=0:0:format=auto`,
+        );
+      } else {
+        extractArgs.push("-vf", filtered.vf);
+      }
+      extractArgs.push("-q:v", "3", path.join(job.framesDir, "%05d.jpg"));
+      await runTool(FFMPEG, extractArgs, {
+        attach,
+        onStdout: progressParser((record) => {
+          extractRatio = Math.max(extractRatio, recordRatio(record, clipDuration, expected));
+        }),
+      });
+      ensureRunning();
+      names = emitStableThumbs(job, res, known, expected, sizes, true);
+      if (names.length === 0) throw new Error("no frames");
+      pushProgress("extract", 1, names.length);
+      phase = "palette";
+      job.resume = { signature: options.resumeSignature, phase };
     } else {
-      extractArgs.push("-vf", filtered.vf);
+      names = emitStableThumbs(job, res, known, expected, sizes, true);
+      pushProgress("extract", 1, names.length);
+      if (phase === "encode") pushProgress("palette", 1, names.length);
     }
-    extractArgs.push("-q:v", "3", path.join(job.framesDir, "%05d.jpg"));
-    await runTool(FFMPEG, extractArgs, {
-      attach,
-      onStdout: progressParser((record) => {
-        extractRatio = Math.max(extractRatio, recordRatio(record, clipDuration, expected));
-      }),
-    });
-    ensureRunning();
-
-    const names = emitStableThumbs(job, res, known, expected, sizes, true);
     clearInterval(timer);
     if (names.length === 0) throw new Error("no frames");
-    pushProgress("extract", 1, names.length);
 
     const pattern = path.join(job.framesDir, "%05d.jpg").replace(/\\/g, "/");
     const palettePath = path.join(job.dir, "palette.png");
-    await runTool(FFMPEG, [
+    if (phase === "palette") {
+      fs.rmSync(palettePath, { force: true });
+      job.resume = { signature: options.resumeSignature, phase };
+      await runTool(FFMPEG, [
       "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
       "-framerate", fpsArg(rate),
       "-start_number", "1",
@@ -638,10 +656,14 @@ async function convert(job, options, res) {
       onStdout: progressParser((record) => {
         pushProgress("palette", recordRatio(record, names.length / rate, names.length), names.length);
       }),
-    });
-    ensureRunning();
-    pushProgress("palette", 1, names.length);
+      });
+      ensureRunning();
+      pushProgress("palette", 1, names.length);
+      phase = "encode";
+      job.resume = { signature: options.resumeSignature, phase };
+    }
 
+    job.resume = { signature: options.resumeSignature, phase: "encode" };
     await runTool(FFMPEG, [
       "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
       "-framerate", fpsArg(rate),
@@ -673,7 +695,9 @@ async function convert(job, options, res) {
     } catch (probeError) {
       console.error(probeError);
     }
+    ensureRunning();
     const saved = rememberGif(job, stat, width, height, names.length);
+    job.resume = null;
     job.status = "done";
     job.gifReady = true;
     job.child = null;
@@ -694,10 +718,19 @@ async function convert(job, options, res) {
     if (action === "stop" || action === "cancel") {
       job.status = "ready";
       job.control = null;
-      if (!res.writableEnded) sse(res, { type: action === "stop" ? "stopped" : "cancelled" });
+      if (action === "cancel") {
+        job.resume = null;
+        fs.rmSync(job.framesDir, { recursive: true, force: true });
+        fs.rmSync(path.join(job.dir, "palette.png"), { force: true });
+        fs.rmSync(job.gifPath, { force: true });
+      } else {
+        job.resume = { signature: options.resumeSignature, phase };
+      }
+      if (!res.writableEnded) sse(res, { type: action === "stop" ? "paused" : "cancelled", phase });
     } else {
       job.status = "error";
       job.control = null;
+      job.resume = null;
       console.error(error);
       if (!res.writableEnded) sse(res, { type: "error", message: friendlyError(error) });
     }
@@ -767,6 +800,7 @@ async function inspect(req, res) {
       gifReady: false,
       control: null,
       child: null,
+      resume: null,
     };
     jobs.set(id, job);
     sendJson(res, 200, { ok: true, file: job.info });
@@ -807,6 +841,14 @@ async function beginConvert(req, res) {
     sendJson(res, 400, { ok: false, message: "구간 길이가 0초입니다. 끝 시간을 시작보다 뒤로 입력해 주세요." });
     return;
   }
+  options.resumeSignature = crypto.createHash("sha256")
+    .update(JSON.stringify({
+      width: options.width, aspect: options.aspect, nx: options.nx, ny: options.ny,
+      crop: options.crop, colors: options.colors, loop: options.loop,
+      start: options.start, end: options.end,
+    }))
+    .update(typeof body.overlay === "string" ? body.overlay : "")
+    .digest("hex");
   options.overlayPath = saveOverlay(job, body.overlay);
   job.control = null;
   applyCors(res);
@@ -833,7 +875,16 @@ function controlJob(req, res) {
       return;
     }
     if (job.status !== "running") {
-      sendJson(res, 200, { ok: true, idle: true });
+      if (action === "cancel") {
+        job.resume = null;
+        fs.rmSync(job.framesDir, { recursive: true, force: true });
+        fs.rmSync(path.join(job.dir, "palette.png"), { force: true });
+        fs.rmSync(job.gifPath, { force: true });
+        job.status = "ready";
+        sendJson(res, 200, { ok: true, action, idle: true });
+      } else {
+        sendJson(res, 200, { ok: true, idle: true });
+      }
       return;
     }
     job.control = action;

@@ -6,8 +6,11 @@ const GifBrowser = (() => {
 
   let ffmpeg = null;
   let loading = null;
+  let controlAction = null;
+  let activeOperation = null;
   let operationVersion = 0;
   let engineVersion = 0;
+  let resumeCheckpoint = null;
   let inputName = "";
   let inputInfo = null;
   let sourceBytes = null;
@@ -522,20 +525,30 @@ const GifBrowser = (() => {
       onEvent({ type: "error", message: "구간 길이가 0초입니다. 끝 시간을 시작보다 뒤로 입력해 주세요." });
       return;
     }
-    const checkpoint = "preview";
+    const signature = JSON.stringify(body);
+    const canResume = resumeCheckpoint && resumeCheckpoint.id === info.id && resumeCheckpoint.signature === signature;
+    const checkpoint = canResume ? resumeCheckpoint.stage : "preview";
+    if (!canResume) resumeCheckpoint = { id: info.id, signature, stage: "preview", paletteBytes: null };
+    controlAction = null;
     const operation = ++operationVersion;
+    const task = { operation, action: null, phase: checkpoint };
+    activeOperation = task;
     const filter = videoFilter(info, options);
     const size = outputSize(info, filter, options);
     const expected = Math.max(1, Math.round(options.span * filter.rate));
     let stage = "변환 준비";
+    const send = (event) => {
+      const controlEvent = event.type === "paused" || event.type === "cancelled";
+      if (activeOperation === task && (!task.action || controlEvent)) onEvent(event);
+    };
     const emit = (phase, ratio) => {
       const clamped = Math.max(0, Math.min(1, ratio || 0));
       const percent = phase === "encode" ? 55 + clamped * 44 : phase === "palette" ? 25 + clamped * 30 : clamped * 25;
-      onEvent({ type: "progress", phase, percent: Math.min(99, percent), frame: Math.round(clamped * expected), total: expected });
+      send({ type: "progress", phase, percent: Math.min(99, percent), frame: Math.round(clamped * expected), total: expected });
     };
     try {
       const ff = await engine();
-      if (operation !== operationVersion) throw new Error("Conversion was superseded.");
+      if (operation !== operationVersion) throw new Error("Conversion was interrupted.");
       if (!inputReady) {
         if (!sourceBytes) throw new Error("missing");
         await ff.writeFile(inputName, sourceBytes);
@@ -553,32 +566,44 @@ const GifBrowser = (() => {
         : "";
       const withVideo = (graph) => (overlay ? `${chain},${graph}` : null);
       if (checkpoint === "preview") {
-        if (info.posterUrl) onEvent({ type: "thumb", url: info.posterUrl, index: 1 });
+        task.phase = "preview";
+        resumeCheckpoint.stage = "preview";
+        if (info.posterUrl) send({ type: "thumb", url: info.posterUrl, index: 1 });
         emit("extract", 0.08);
         try {
           const previewReady = await Promise.race([
-            previewFrames(onEvent),
+            previewFrames(send),
             new Promise((resolve) => setTimeout(() => resolve(false), 4000)),
           ]);
           if (previewReady) emit("extract", 1);
         } catch (error) {
-          throw error;
+          if (!task.action) throw error;
         }
-        if (operation !== operationVersion) throw new Error("Conversion was superseded.");
+        if (operation !== operationVersion) throw new Error("Conversion was interrupted.");
       }
       if (checkpoint === "preview" || checkpoint === "palette") {
         stage = "색상 팔레트 생성";
+        task.phase = "palette";
+        resumeCheckpoint.stage = "palette";
+        resumeCheckpoint.paletteBytes = null;
         emit("palette", 0);
+        await ff.deleteFile("palette.png").catch(() => {});
         const paletteArgs = mediaArgs(options, overlay ? ["-loop", "1", "-i", "overlay.png"] : []);
         paletteArgs.push("-an", "-progress", "pipe:1", "-stats_period", "0.25");
         const paletteGraph = `palettegen=stats_mode=diff:reserve_transparent=0:max_colors=${options.colors}`;
         if (overlay) paletteArgs.push("-filter_complex", withVideo(paletteGraph), "palette.png");
         else paletteArgs.push("-vf", `${filter.vf},${paletteGraph}`, "palette.png");
         await run(ff, paletteArgs, (ratio) => emit("palette", ratio), options.span, operation, 0);
+        resumeCheckpoint.paletteBytes = await ff.readFile("palette.png");
+      } else if (checkpoint === "encode" && resumeCheckpoint.paletteBytes) {
+        await ff.writeFile("palette.png", resumeCheckpoint.paletteBytes);
       }
       if (checkpoint !== "read") {
         stage = "GIF 인코딩";
+        task.phase = "encode";
+        resumeCheckpoint.stage = "encode";
         emit("encode", 0.05);
+        await ff.deleteFile("out.gif").catch(() => {});
         const gifArgs = mediaArgs(options, overlay ? ["-loop", "1", "-i", "overlay.png", "-i", "palette.png"] : ["-i", "palette.png"]);
         const paletteIndex = overlay ? "2" : "1";
         const gifGraph = overlay
@@ -587,7 +612,7 @@ const GifBrowser = (() => {
         gifArgs.push("-an", "-filter_complex", gifGraph, "-loop", options.loop ? "0" : "-1", "out.gif");
         gifArgs.splice(gifArgs.length - 1, 0, "-progress", "pipe:1", "-stats_period", "0.25");
         await run(ff, gifArgs, (ratio) => emit("encode", ratio), options.span, operation, expected);
-        if (operation !== operationVersion) throw new Error("Conversion was superseded.");
+        if (operation !== operationVersion) throw new Error("Conversion was interrupted.");
       }
       const gif = await readBlob(ff, "out.gif", "image/gif");
       stage = "GIF 결과 확인";
@@ -617,7 +642,9 @@ const GifBrowser = (() => {
       } catch (storageError) {
         storageWarning = "GIF는 완성됐지만 브라우저 보관함에 저장하지 못했습니다. 다운로드는 사용할 수 있습니다.";
       }
-      onEvent({
+      if (task.action || operation !== operationVersion) throw new Error("Conversion was interrupted.");
+      resumeCheckpoint = null;
+      send({
         type: "done",
         filename: info.downloadName,
         bytes: gif.size,
@@ -632,15 +659,45 @@ const GifBrowser = (() => {
         storageWarning,
       });
     } catch (error) {
+      const action = task.action || controlAction;
+      if (action === "stop") {
+        send({ type: "paused", phase: task.phase });
+        return;
+      }
+      if (action === "cancel") {
+        resumeCheckpoint = null;
+        send({ type: "cancelled" });
+        return;
+      }
+      resumeCheckpoint = null;
       inputReady = false;
       engineVersion += 1;
       const failedEngine = ffmpeg;
       ffmpeg = null;
       loading = null;
       try { failedEngine?.terminate(); } catch (_) {}
-      onEvent({ type: "error", message: explainFailure(error, stage) });
+      send({ type: "error", message: explainFailure(error, stage) });
+    } finally {
+      if (activeOperation === task) activeOperation = null;
+      if (controlAction === "stop" || controlAction === "cancel") controlAction = null;
     }
   }
 
-  return { inspect, convert, library, remove };
+  function control(action) {
+    if (action === "cancel") resumeCheckpoint = null;
+    const task = activeOperation;
+    if (!task) return false;
+    task.action = action;
+    controlAction = action;
+    operationVersion += 1;
+    engineVersion += 1;
+    inputReady = false;
+    const current = ffmpeg;
+    ffmpeg = null;
+    loading = null;
+    try { current?.terminate(); } catch (_) {}
+    return true;
+  }
+
+  return { inspect, convert, control, library, remove };
 })();

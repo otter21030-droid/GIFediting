@@ -18,6 +18,9 @@
   const percent = $("#editorPercent");
   const errorBox = $("#editorError");
   const resultPanel = $("#resultPanel");
+  const originalFrames = $("#originalFrames");
+  const resultFrames = $("#resultFrames");
+  const resultFrameList = $("#resultFrameList");
   const saveConfig = $("#saveConfig");
   const toolsHeading = $(".tools-heading");
   const addGifButton = document.createElement("button");
@@ -49,6 +52,58 @@
   let job = 0;
   let editorFiles = [];
   let addingMoreFiles = false;
+  let editorBusy = false;
+  const frameUrls = new Map();
+
+  function setEditorBusy(value) {
+    editorBusy = value;
+    input.disabled = value;
+    addGifButton.disabled = value;
+    fileQueue.querySelectorAll("button").forEach((button) => { button.disabled = value; });
+    picker.querySelectorAll("button[data-tool]").forEach((button) => { button.disabled = value; });
+    config.querySelectorAll("button, input, select").forEach((control) => { control.disabled = value; });
+  }
+
+  async function renderFrameGrid(source, grid, countLabel) {
+    for (const url of frameUrls.get(grid) || []) URL.revokeObjectURL(url);
+    frameUrls.set(grid, []);
+    grid.replaceChildren();
+    countLabel.textContent = "프레임을 만드는 중…";
+    try {
+      const engine = await getEngine();
+      const token = crypto.randomUUID().replace(/-/g, "");
+      const inputName = `grid-${token}.gif`;
+      const pattern = `grid-${token}-%05d.jpg`;
+      await engine.writeFile(inputName, new Uint8Array(await source.arrayBuffer()));
+      const code = await engine.exec(["-y", "-hide_banner", "-loglevel", "error", "-i", inputName, "-vf", "scale=120:-1:flags=lanczos", "-vsync", "0", pattern]);
+      await engine.deleteFile(inputName).catch(() => {});
+      if (code !== 0) throw new Error("프레임을 추출하지 못했습니다.");
+      const entries = (await engine.listDir("/")).map((entry) => entry.name).filter((name) => name.startsWith(`grid-${token}-`) && name.endsWith(".jpg")).sort();
+      if (!entries.length) throw new Error("GIF 프레임이 없습니다.");
+      for (let index = 0; index < entries.length; index += 1) {
+        const name = entries[index];
+        const bytes = await engine.readFile(name);
+        const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+        frameUrls.get(grid).push(url);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.setAttribute("aria-label", `${index + 1}번째 프레임 미리보기`);
+        button.innerHTML = `<img alt="" /><small>${index + 1}</small>`;
+        button.querySelector("img").src = url;
+        button.addEventListener("click", () => {
+          grid.querySelectorAll("button").forEach((item) => item.classList.toggle("selected", item === button));
+        });
+        grid.append(button);
+        await engine.deleteFile(name).catch(() => {});
+      }
+      countLabel.textContent = `${entries.length.toLocaleString("ko-KR")}개 프레임 · 최대 5행 표시`;
+      return entries.length;
+    } catch (error) {
+      grid.replaceChildren();
+      countLabel.textContent = error.message || "프레임 미리보기를 불러오지 못했습니다.";
+      return 0;
+    }
+  }
 
   function message(text, isError = true) {
     alertBox.hidden = !text;
@@ -78,6 +133,7 @@
     if (bytes.length < 13 || String.fromCharCode(...bytes.slice(0, 3)) !== "GIF") return null;
     const width = bytes[6] | (bytes[7] << 8);
     const height = bytes[8] | (bytes[9] << 8);
+    if (!width || !height) return null;
     let offset = 13;
     const packed = bytes[10];
     if (packed & 0x80) offset += 3 * (1 << ((packed & 7) + 1));
@@ -113,6 +169,7 @@
       }
       break;
     }
+    if (!frames) return null;
     return { width, height, frames, duration: delay || frames * 0.1, loop };
   }
 
@@ -168,6 +225,10 @@
     resultBlob = null;
     editAgainButton.hidden = true;
     resultPanel.hidden = true;
+    resultFrameList.hidden = true;
+    errorBox.hidden = true;
+    progress.hidden = true;
+    status.textContent = "GIF 파일을 준비했습니다";
     saveConfig.hidden = true;
     workspace.hidden = false;
     drop.hidden = true;
@@ -182,6 +243,12 @@
     picker.querySelectorAll("button").forEach((button) => button.classList.remove("selected"));
     config.hidden = true;
     message("");
+    setEditorBusy(true);
+    try {
+      await renderFrameGrid(file, originalFrames, $("#originalFramesCount"));
+    } finally {
+      setEditorBusy(false);
+    }
   }
 
   function selectTool(name) {
@@ -346,6 +413,7 @@
     const thisJob = ++job;
     const button = config.querySelector("[data-go]");
     button.disabled = true;
+    setEditorBusy(true);
     errorBox.hidden = true;
     progress.hidden = false;
     $("#editorPercent").textContent = "0%";
@@ -359,6 +427,12 @@
       await engine.deleteFile(out).catch(() => {});
       await engine.writeFile("source.gif", sourceBytes);
       const args = makeArgs(options, out);
+      const logs = [];
+      const onLog = ({ message: line }) => {
+        if (!line) return;
+        logs.push(line);
+        if (logs.length > 30) logs.shift();
+      };
       const onProgress = ({ progress: amount }) => {
         if (thisJob !== job) return;
         const value = Math.max(0, Math.min(99, Math.round(amount * 100)));
@@ -366,11 +440,17 @@
         $("#editorPercent").textContent = `${value}%`;
         status.textContent = `${toolNames[name]} 작업 중`;
       };
+      engine.on("log", onLog);
       engine.on("progress", onProgress);
-      const code = await engine.exec(args);
-      engine.off("progress", onProgress);
+      let code;
+      try {
+        code = await engine.exec(args, 10 * 60 * 1000);
+      } finally {
+        engine.off("log", onLog);
+        engine.off("progress", onProgress);
+      }
       if (thisJob !== job) return;
-      if (code !== 0) throw new Error("편집에 실패했습니다. 옵션을 확인하고 다시 시도해 주세요.");
+      if (code !== 0) throw new Error(`편집에 실패했습니다. ${logs.slice(-8).join(" ") || "옵션을 확인하고 다시 시도해 주세요."}`);
       const data = await engine.readFile(out);
       resultType = ext === "mp4" ? "video/mp4" : ext === "jpg" ? "image/jpeg" : "image/gif";
       resultBlob = new Blob([data], { type: resultType });
@@ -392,6 +472,11 @@
       $("#resultInfo").innerHTML = metaMarkup(resultMetadata, resultBlob.size);
       $("#resultTitle").textContent = name === "resize" ? "Resized GIF" : `${toolNames[name]} 결과`;
       $("#resultMeta").textContent = `${humanBytes(resultBlob.size)} · ${meta?.width || "-"} × ${meta?.height || "-"}`;
+      resultFrameList.hidden = ext !== "gif";
+      if (ext === "gif") {
+        status.textContent = "편집 결과 프레임을 준비하는 중";
+        await renderFrameGrid(resultBlob, resultFrames, $("#resultFramesCount"));
+      }
       resultPanel.hidden = false;
       if (name === "resize") $("#originalBody").hidden = true;
       saveConfig.hidden = false;
@@ -409,13 +494,17 @@
       errorBox.hidden = false;
       status.textContent = "작업 실패";
     } finally {
-      if (thisJob === job) button.disabled = false;
+      if (thisJob === job) {
+        button.disabled = false;
+        setEditorBusy(false);
+      }
     }
   }
 
   function makeArgs(options, out) {
     const args = ["-y", "-hide_banner", "-nostdin", "-i", "source.gif"];
     const filters = [];
+    let paletteGraph = "";
     if (options.name === "resize") filters.push(`scale=${options.width}:${options.height}:flags=lanczos`);
     if (options.name === "crop") {
       filters.push(`crop=${options.cropWidth}:${options.cropHeight}:${options.x}:${options.y}`);
@@ -428,7 +517,10 @@
         const sourceFps = sourceMeta.duration > 0 ? sourceMeta.frames / sourceMeta.duration : 15;
         filters.push(`fps=${Math.max(1, Math.floor(sourceFps * 0.7))}`);
       }
-      if (options.colors) filters.push("split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse");
+      if (options.colors) {
+        const prefilter = filters.length ? `${filters.join(",")},` : "";
+        paletteGraph = `[0:v]${prefilter}split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse[out]`;
+      }
     }
     if (options.name === "rotate") {
       if (options.rotation === 90) filters.push("transpose=1");
@@ -441,10 +533,8 @@
     if (options.name === "reverse") filters.push("reverse");
     if (options.name === "speed") filters.push(`setpts=PTS/${options.speed}`);
     if (options.name === "cut") args.push("-ss", options.start.toFixed(3), "-t", (options.end - options.start).toFixed(3));
-    if (filters.length) {
-      const isPaletteGraph = options.name === "downsize" && options.colors;
-      args.push(isPaletteGraph ? "-filter_complex" : "-vf", filters.join(","));
-    }
+    if (paletteGraph) args.push("-filter_complex", paletteGraph, "-map", "[out]");
+    else if (filters.length) args.push("-vf", filters.join(","));
     if (options.name === "format" && options.format === "mp4") args.push("-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart");
     if (options.name === "format" && options.format === "jpg") args.push("-frames:v", "1", "-q:v", "2");
     if (out.endsWith(".gif")) args.push("-loop", "0");
@@ -535,6 +625,9 @@
     picker.querySelectorAll("button").forEach((button) => button.classList.remove("selected"));
     selectTool(selectedTool || "resize");
     status.textContent = "편집본을 다시 수정할 수 있습니다";
+    setEditorBusy(true);
+    await renderFrameGrid(revised, originalFrames, $("#originalFramesCount"));
+    setEditorBusy(false);
   });
 
   $("#gifPick").addEventListener("click", () => { addingMoreFiles = false; input.click(); });
