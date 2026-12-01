@@ -73,7 +73,7 @@ async function addWebmDuration(blob, seconds) {
   new DataView(duration.buffer).setFloat64(3, seconds * 1000, false);
   const infoEnd = info.data + info.size;
   const output = new Uint8Array(bytes.length + duration.length);
-  output.set(bytes.subarray(0, info.data + info.sizeLength));
+  output.set(bytes.subarray(0, info.data));
   output.set(writeEbmlSize(info.size + duration.length, info.sizeLength), infoOffset + info.idLength);
   output.set(bytes.subarray(info.data), info.data + duration.length);
   output.set(duration, infoEnd);
