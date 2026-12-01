@@ -584,13 +584,13 @@ const GifBrowser = (() => {
         resumeCheckpoint.stage = "preview";
         resumeCheckpoint.progressPhase = "preview";
         if (info.posterUrl) send({ type: "thumb", url: info.posterUrl, index: 1 });
-        emit("extract", 0);
+        emit("preview", 0);
         try {
           const previewReady = await Promise.race([
-            previewFrames(send, (ratio, count) => emit("extract", ratio, count)),
+            previewFrames(send, (ratio, count) => emit("preview", ratio, count)),
             new Promise((resolve) => setTimeout(() => resolve(false), 4000)),
           ]);
-          if (previewReady) emit("extract", 1);
+          if (previewReady) emit("preview", 1);
         } catch (error) {
           if (!task.action) throw error;
         }
