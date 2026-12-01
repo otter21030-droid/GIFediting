@@ -99,7 +99,9 @@ async function run() {
   try {
     const genFrame = document.querySelector("#generator");
     const editFrame = document.querySelector("#editor");
-    await Promise.all([new Promise((resolve) => genFrame.onload = resolve), new Promise((resolve) => editFrame.onload = resolve)]);
+    await Promise.all([genFrame, editFrame].map((frame) => frame.contentDocument?.readyState === "complete"
+      ? Promise.resolve()
+      : new Promise((resolve) => { frame.addEventListener("load", resolve, { once: true }); setTimeout(resolve, 15000); })));
     const win = genFrame.contentWindow;
     const ewin = editFrame.contentWindow;
     await waitFor(() => win.document.querySelector("#libraryBtn") && ewin.document.querySelector("#gifPick"), "앱 초기화");
