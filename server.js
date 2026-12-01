@@ -546,13 +546,21 @@ async function convert(job, options, res) {
   let phase = resume?.phase || "extract";
   if (phase === "palette" && listFrames(job.framesDir).length === 0) phase = "extract";
   if (phase === "encode" && (!listFrames(job.framesDir).length || !fs.existsSync(path.join(job.dir, "palette.png")))) phase = "palette";
+  const startingPhase = phase;
+  const bounds = { extract: [0, 65], palette: [65, 82], encode: [82, 99] };
+  const phaseStart = bounds[phase][0];
+  const phaseEnd = bounds[phase][1];
+  let resumePercent = resume?.phase === phase && Number.isFinite(resume.percent)
+    ? Math.max(phaseStart, Math.min(phaseEnd, resume.percent))
+    : phaseStart;
+  let lastPercent = resumePercent;
   if (phase === "extract") {
     fs.rmSync(job.framesDir, { recursive: true, force: true });
     fs.mkdirSync(job.framesDir, { recursive: true });
     fs.rmSync(path.join(job.dir, "palette.png"), { force: true });
   }
   fs.rmSync(job.gifPath, { force: true });
-  job.resume = { signature: options.resumeSignature, phase };
+  job.resume = { signature: options.resumeSignature, phase, percent: resumePercent };
 
   job.status = "running";
   job.gifReady = false;
@@ -564,15 +572,15 @@ async function convert(job, options, res) {
 
   const pushProgress = (phase, ratio, frameCount) => {
     const clamped = Math.max(0, Math.min(1, ratio || 0));
-    const percent = phase === "encode"
-      ? 82 + clamped * 17
-      : phase === "palette"
-        ? 65 + clamped * 17
-        : clamped * 65;
+    const [start, end] = bounds[phase];
+    const base = phase === startingPhase ? resumePercent : start;
+    const percent = base + clamped * (end - base);
+    lastPercent = Math.max(lastPercent, Math.min(end, percent));
+    job.resume = { signature: options.resumeSignature, phase, percent: lastPercent };
     sse(res, {
       type: "progress",
       phase,
-      percent: Math.min(99, percent),
+      percent: Math.min(99, lastPercent),
       frame: frameCount,
       total: expected,
     });
@@ -629,11 +637,11 @@ async function convert(job, options, res) {
       if (names.length === 0) throw new Error("no frames");
       pushProgress("extract", 1, names.length);
       phase = "palette";
-      job.resume = { signature: options.resumeSignature, phase };
+      resumePercent = bounds.palette[0];
+      lastPercent = resumePercent;
+      job.resume = { signature: options.resumeSignature, phase, percent: resumePercent };
     } else {
       names = emitStableThumbs(job, res, known, expected, sizes, true);
-      pushProgress("extract", 1, names.length);
-      if (phase === "encode") pushProgress("palette", 1, names.length);
     }
     clearInterval(timer);
     if (names.length === 0) throw new Error("no frames");
@@ -642,7 +650,7 @@ async function convert(job, options, res) {
     const palettePath = path.join(job.dir, "palette.png");
     if (phase === "palette") {
       fs.rmSync(palettePath, { force: true });
-      job.resume = { signature: options.resumeSignature, phase };
+      job.resume = { signature: options.resumeSignature, phase, percent: lastPercent };
       await runTool(FFMPEG, [
       "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
       "-framerate", fpsArg(rate),
@@ -660,10 +668,16 @@ async function convert(job, options, res) {
       ensureRunning();
       pushProgress("palette", 1, names.length);
       phase = "encode";
-      job.resume = { signature: options.resumeSignature, phase };
+      resumePercent = bounds.encode[0];
+      lastPercent = resumePercent;
+      job.resume = { signature: options.resumeSignature, phase, percent: resumePercent };
     }
 
-    job.resume = { signature: options.resumeSignature, phase: "encode" };
+    if (phase !== startingPhase) {
+      resumePercent = bounds.encode[0];
+      lastPercent = Math.max(lastPercent, resumePercent);
+    }
+    job.resume = { signature: options.resumeSignature, phase: "encode", percent: lastPercent };
     await runTool(FFMPEG, [
       "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
       "-framerate", fpsArg(rate),
@@ -724,7 +738,7 @@ async function convert(job, options, res) {
         fs.rmSync(path.join(job.dir, "palette.png"), { force: true });
         fs.rmSync(job.gifPath, { force: true });
       } else {
-        job.resume = { signature: options.resumeSignature, phase };
+        job.resume = { signature: options.resumeSignature, phase, percent: lastPercent };
       }
       if (!res.writableEnded) sse(res, { type: action === "stop" ? "paused" : "cancelled", phase });
     } else {

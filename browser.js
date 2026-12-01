@@ -332,7 +332,7 @@ const GifBrowser = (() => {
     return args;
   }
 
-  function previewFrames(onEvent) {
+  function previewFrames(onEvent, onProgress = () => {}) {
     if (!sourceBytes) return Promise.resolve(false);
     const previewTypes = {
       mp4: "video/mp4", m4v: "video/mp4", mov: "video/quicktime", webm: "video/webm",
@@ -388,6 +388,7 @@ const GifBrowser = (() => {
             if (blob) {
               generated += 1;
               onEvent({ type: "thumb", url: URL.createObjectURL(blob), index: index + 1 });
+              onProgress(generated / count, count);
             }
           }
           } catch (_) {
@@ -531,6 +532,12 @@ const GifBrowser = (() => {
     const canResume = resumeCheckpoint && resumeCheckpoint.id === info.id && resumeCheckpoint.signature === signature;
     const checkpoint = canResume ? resumeCheckpoint.stage : "preview";
     if (!canResume) resumeCheckpoint = { id: info.id, signature, stage: "preview", paletteBytes: null };
+    const progressBounds = { preview: [0, 25], palette: [25, 55], encode: [55, 99] };
+    const [checkpointStart, checkpointEnd] = progressBounds[checkpoint];
+    let checkpointPercent = canResume && Number.isFinite(resumeCheckpoint.percent)
+      ? Math.max(checkpointStart, Math.min(checkpointEnd, resumeCheckpoint.percent))
+      : checkpointStart;
+    let lastPercent = checkpointPercent;
     controlAction = null;
     const operation = ++operationVersion;
     const task = { operation, action: null, phase: checkpoint };
@@ -543,10 +550,15 @@ const GifBrowser = (() => {
       const controlEvent = event.type === "paused" || event.type === "cancelled";
       if (activeOperation === task && (!task.action || controlEvent)) onEvent(event);
     };
-    const emit = (phase, ratio) => {
+    const emit = (phase, ratio, frameTotal = expected) => {
       const clamped = Math.max(0, Math.min(1, ratio || 0));
-      const percent = phase === "encode" ? 55 + clamped * 44 : phase === "palette" ? 25 + clamped * 30 : clamped * 25;
-      send({ type: "progress", phase, percent: Math.min(99, percent), frame: Math.round(clamped * expected), total: expected });
+      const [start, end] = progressBounds[phase];
+      const base = phase === checkpoint ? checkpointPercent : start;
+      const percent = base + clamped * (end - base);
+      lastPercent = Math.max(lastPercent, Math.min(end, percent));
+      resumeCheckpoint.progressPhase = phase;
+      resumeCheckpoint.percent = lastPercent;
+      send({ type: "progress", phase, percent: Math.min(99, lastPercent), frame: Math.round(clamped * frameTotal), total: frameTotal });
     };
     try {
       const ff = await engine();
@@ -570,11 +582,12 @@ const GifBrowser = (() => {
       if (checkpoint === "preview") {
         task.phase = "preview";
         resumeCheckpoint.stage = "preview";
+        resumeCheckpoint.progressPhase = "preview";
         if (info.posterUrl) send({ type: "thumb", url: info.posterUrl, index: 1 });
-        emit("extract", 0.08);
+        emit("extract", 0);
         try {
           const previewReady = await Promise.race([
-            previewFrames(send),
+            previewFrames(send, (ratio, count) => emit("extract", ratio, count)),
             new Promise((resolve) => setTimeout(() => resolve(false), 4000)),
           ]);
           if (previewReady) emit("extract", 1);
@@ -587,6 +600,7 @@ const GifBrowser = (() => {
         stage = "색상 팔레트 생성";
         task.phase = "palette";
         resumeCheckpoint.stage = "palette";
+        resumeCheckpoint.progressPhase = "palette";
         resumeCheckpoint.paletteBytes = null;
         emit("palette", 0);
         await ff.deleteFile("palette.png").catch(() => {});
@@ -604,7 +618,8 @@ const GifBrowser = (() => {
         stage = "GIF 인코딩";
         task.phase = "encode";
         resumeCheckpoint.stage = "encode";
-        emit("encode", 0.05);
+        resumeCheckpoint.progressPhase = "encode";
+        emit("encode", 0);
         await ff.deleteFile("out.gif").catch(() => {});
         const gifArgs = mediaArgs(options, overlay ? ["-loop", "1", "-i", "overlay.png", "-i", "palette.png"] : ["-i", "palette.png"]);
         const paletteIndex = overlay ? "2" : "1";
@@ -663,6 +678,8 @@ const GifBrowser = (() => {
     } catch (error) {
       const action = task.action || controlAction;
       if (action === "stop") {
+        resumeCheckpoint.percent = lastPercent;
+        resumeCheckpoint.progressPhase = task.phase;
         send({ type: "paused", phase: task.phase });
         return;
       }

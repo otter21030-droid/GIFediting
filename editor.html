@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>쓰기 쉬운 GIF 편집기</title>
   <link rel="stylesheet" href="styles.css" />
-  <link rel="stylesheet" href="editor.css?v=20261201a" />
+  <link rel="stylesheet" href="editor.css?v=20261202b" />
 </head>
 <body class="editor-page">
   <div class="shell">
@@ -42,7 +42,7 @@
             <div class="preview-body" id="originalBody">
               <div class="gif-stage"><img id="originalGif" alt="원본 GIF 미리보기" /><div class="editor-overlay-layer" id="editorOverlayLayer" aria-label="스티커와 텍스트 배치"></div></div>
               <section class="frame-list">
-                <header><h3>원본 프레임</h3><span id="originalFramesCount">프레임을 불러오는 중</span></header>
+                <header><h3>원본 프레임</h3><span id="originalFramesCount">프레임을 불러오는 중</span><button type="button" class="btn cancel frame-all-button" id="allFramesButton" hidden>전체 GIF 선택</button></header>
                 <div class="gif-frame-grid" id="originalFrames" aria-label="원본 GIF 프레임 목록"></div>
               </section>
               <dl class="gif-meta" id="originalInfo"></dl>
@@ -100,12 +100,17 @@
       </section>
 
       <section class="edited-library" id="editedLibrary" hidden>
-        <header><div><p class="eyebrow">YOUR EDITED GIFS</p><h2>편집된 GIF</h2></div><button type="button" class="btn cancel" id="backToEditor">편집기로 돌아가기</button></header>
+        <header><div><p class="eyebrow">YOUR EDITED GIFS</p><h2>편집된 GIF</h2></div></header>
         <div class="edited-library-grid" id="editedLibraryGrid"></div>
         <p class="edited-library-empty" id="editedLibraryEmpty">아직 저장된 편집 GIF가 없습니다. Editor Tools에서 Go!를 누르면 이곳에 보관됩니다.</p>
       </section>
     </main>
   </div>
-  <script type="module" src="gif-editor.mjs?v=20261201a"></script>
+  <div class="preview-lightbox" id="editPreviewLightbox" hidden role="dialog" aria-modal="true" aria-label="확대 편집 미리보기">
+    <button type="button" class="preview-lightbox-close" id="editPreviewClose" aria-label="미리보기 닫기">×</button>
+    <div class="preview-lightbox-content"><img id="editPreviewLargeImage" alt="확대된 편집 미리보기" /><div class="preview-large-overlays" id="editPreviewLargeOverlays"></div></div>
+    <p>Esc 또는 바깥 영역을 눌러 닫기</p>
+  </div>
+  <script type="module" src="gif-editor.mjs?v=20261202b"></script>
 </body>
 </html>
